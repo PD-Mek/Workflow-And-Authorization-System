@@ -1,13 +1,16 @@
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from email.message import EmailMessage
 import logging
 import smtplib
 
-from sqlalchemy.orm import Session
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import settings
 from app.core.database import SessionLocal
-from app.models import NotificationLog, Request
+from app.models import Employee, NotificationLog, Request
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +136,27 @@ def _build_email_content(
     return subject, plain_body, html_body
 
 
+def _send_smtp_email(
+    recipient_email: str,
+    subject: str,
+    plain_body: str,
+    html_body: str,
+) -> None:
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = f"{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>"
+    msg["To"] = recipient_email
+    msg.set_content(plain_body)
+    msg.add_alternative(html_body, subtype="html")
+
+    with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as smtp:
+        if settings.SMTP_USE_TLS:
+            smtp.starttls()
+        if settings.SMTP_USERNAME:
+            smtp.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
+        smtp.send_message(msg)
+
+
 def send_workflow_notifications_task(
     request_id: str,
     request_no: str,
@@ -172,20 +196,12 @@ def send_workflow_notifications_task(
             db.flush()
 
             try:
-                msg = EmailMessage()
-                msg["Subject"] = subject
-                msg["From"] = f"{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>"
-                msg["To"] = recipient.email
-                msg.set_content(plain_body)
-                msg.add_alternative(html_body, subtype="html")
-
-                with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as smtp:
-                    if settings.SMTP_USE_TLS:
-                        smtp.starttls()
-                    if settings.SMTP_USERNAME:
-                        smtp.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
-                    smtp.send_message(msg)
-
+                _send_smtp_email(
+                    recipient_email=recipient.email,
+                    subject=subject,
+                    plain_body=plain_body,
+                    html_body=html_body,
+                )
                 log_entry.status = "SENT"
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to send email to %s: %s", recipient.email, exc)
@@ -196,3 +212,84 @@ def send_workflow_notifications_task(
         db.commit()
     finally:
         db.close()
+
+
+def resend_notification_log(db: Session, log_id: str) -> NotificationLog:
+    """Manually resend an existing notification log (whether FAILED or already SENT)."""
+    log_entry = db.get(NotificationLog, log_id)
+    if not log_entry:
+        raise HTTPException(status_code=404, detail="Notification log not found")
+
+    req = db.scalar(
+        select(Request)
+        .options(
+            joinedload(Request.document_type),
+            joinedload(Request.requester),
+            joinedload(Request.audit_logs),
+        )
+        .where(Request.id == log_entry.request_id)
+    )
+    if not req:
+        raise HTTPException(status_code=404, detail="Associated request not found")
+
+    recipient_emp = db.scalar(select(Employee).where(Employee.email == log_entry.recipient_email))
+    recipient = EmailRecipient(
+        email=log_entry.recipient_email,
+        full_name=recipient_emp.full_name if recipient_emp else log_entry.recipient_email,
+        role=log_entry.recipient_role,
+    )
+
+    latest_comment = None
+    if req.audit_logs:
+        latest_log = sorted(req.audit_logs, key=lambda x: x.created_at)[-1]
+        latest_comment = latest_log.comment
+
+    detail_url = f"{settings.APP_BASE_URL.rstrip('/')}/requests/{req.id}"
+    subject, plain_body, html_body = _build_email_content(
+        request_no=req.request_no,
+        title=req.title,
+        doc_type_name=req.document_type.name,
+        requester_name=req.requester.full_name,
+        status=req.status,
+        event_type=log_entry.event_type,
+        recipient=recipient,
+        comment=latest_comment,
+        detail_url=detail_url,
+    )
+
+    log_entry.retry_count += 1
+    log_entry.subject = subject
+    log_entry.sent_at = datetime.now(timezone.utc)
+
+    try:
+        _send_smtp_email(
+            recipient_email=log_entry.recipient_email,
+            subject=subject,
+            plain_body=plain_body,
+            html_body=html_body,
+        )
+        log_entry.status = "SENT"
+        log_entry.error_message = None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Manual resend failed for %s: %s", log_entry.recipient_email, exc)
+        log_entry.status = "FAILED"
+        log_entry.error_message = str(exc)
+
+    db.commit()
+    db.refresh(log_entry)
+    return log_entry
+
+
+def retry_failed_notifications(db: Session, limit: int = 50) -> list[NotificationLog]:
+    """Manually retry all FAILED notification logs (up to limit)."""
+    failed_logs = db.scalars(
+        select(NotificationLog)
+        .where(NotificationLog.status == "FAILED")
+        .order_by(NotificationLog.sent_at.asc())
+        .limit(limit)
+    ).all()
+
+    results: list[NotificationLog] = []
+    for entry in failed_logs:
+        results.append(resend_notification_log(db, entry.id))
+    return results
