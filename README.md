@@ -29,17 +29,19 @@
 ระบบถูกออกแบบด้วย **Modular Layered Architecture** เพื่อแยกส่วน Business Logic, Workflow Engine, Authorization และ Notification ออกจากกันอย่างชัดเจน:
 
 - **Dynamic Workflow Engine & Runtime Snapshot**
-  - แยก **Workflow Template** ออกจาก **Workflow Instance** รองรับการคำนวณผู้อนุมัติอัตโนมัติจากผังองค์กร (`LINE_MANAGER`, `DEPARTMENT_HEAD`, `SPECIFIC_ROLE`, `SPECIFIC_USER`)
+  - แยก **Workflow Template** ออกจาก **Workflow Instance** รองรับการคำนวณผู้อนุมัติอัตโนมัติจากผังองค์กร (`LINE_MANAGER`, `REQUESTER_DEPT_HEAD`, `DEPARTMENT_HEAD`, `SPECIFIC_ROLE`, `SPECIFIC_USER`) พร้อมข้ามผู้อนุมัติที่สถานะไม่ Active อัตโนมัติ
   - รองรับเงื่อนไขแบบ **Conditional Routing** (เช่น ใบขอซื้อที่วงเงินเกิน 50,000 บาท จะเพิ่มขั้นอนุมัติระดับ Managing Director อัตโนมัติ)
-  - มีระบบ **Workflow Preview** ให้ผู้ร้องขอเห็นสายอนุมัติทั้งหมดก่อนกดส่ง และตรึงสายอนุมัติ (Snapshot) ณ เวลาที่กด Submit เพื่อไม่ให้เอกสารที่กำลังวิ่งอยู่ได้รับผลกระทบหากโครงสร้างองค์กรเปลี่ยนแปลงภายหลัง
-- **Hybrid Authorization (RBAC + Org-Based Access Control)**
-  - ตรวจสอบสิทธิ์ทุก Request ที่ฝั่ง Backend API (ไม่พึ่งพาการซ่อนปุ่มบน Frontend เพียงอย่างเดียว)
+  - มีระบบ **Workflow Preview** (รองรับ `AbortSignal` ป้องกัน Race Condition) ให้ผู้ร้องขอเห็นสายอนุมัติทั้งหมดก่อนกดส่ง และตรึงสายอนุมัติ (Snapshot) ณ เวลาที่กด Submit เพื่อไม่ให้เอกสารที่กำลังวิ่งอยู่ได้รับผลกระทบหากโครงสร้างองค์กรเปลี่ยนแปลงภายหลัง
+- **Hybrid Authorization (RBAC + Org-Based Access Control) & Performance**
+  - ตรวจสอบสิทธิ์ทุก Request ที่ฝั่ง Backend API โดย Push เงื่อนไขสิทธิ์, การกรองสถานะ และ Pagination (`limit`/`offset`) ลงไปที่ระดับ SQL Query โดยตรง
   - บังคับใช้ **Optimistic Locking (`version_lock`)** ร่วมกับ Database Transaction เพื่อป้องกันปัญหา Race Condition (เช่น การกด Approve ซ้ำพร้อมกัน หรือการ Cancel พร้อมกับการ Approve)
+  - รองรับการอัปโหลดไฟล์แนบแบบ Chunked Streaming (จำกัดขนาดไม่เกิน 10 MB, ตรวจสอบ Allowlist) และดาวน์โหลดผ่าน JWT Authentication
 - **Return for Revision & Append-only Audit Trail**
   - ผู้อนุมัติสามารถกด `Approve`, `Reject` หรือ **`Return`** (ส่งกลับแก้ไขพร้อมระบุเหตุผล) ได้ โดยเมื่อผู้ร้องขอแก้ไขและส่งใหม่ ระบบจะเพิ่มเลข `revision_no` และเก็บประวัติรอบก่อนหน้าไว้ครบถ้วน
   - บันทึกทุกการกระทำใน `request_audit_logs` แบบ Append-only เพื่อการตรวจสอบย้อนหลัง
-- **Event-Driven Async Email Notification**
-  - ส่งอีเมลแจ้งเตือนผ่าน Background Task ทุกครั้งที่สถานะเปลี่ยน โดยส่งเฉพาะผู้ที่เกี่ยวข้อง (**Requester + Previous Approvers + Current Approver**) พร้อม Deep Link เปิดหน้าเอกสารได้ทันที และบันทึกประวัติใน `notification_logs`
+- **Event-Driven Async Email Notification & Manual Retry**
+  - ส่งอีเมลแจ้งเตือนผ่าน Background Task ทุกครั้งที่สถานะเปลี่ยน โดยส่งเฉพาะผู้ที่เกี่ยวข้อง (**Requester + Previous Approvers + Current Approver**) พร้อม Deep Link เปิดหน้าเอกสารได้ทันที
+  - บันทึกประวัติใน `notification_logs` พร้อมรองรับการกด **Resend (ส่งซ้ำรายรายการ)** และ **Retry Failed (ส่งซ้ำที่ล้มเหลวทั้งหมด)** จากหน้าจอได้ทันที
 - **Decoupled Master Data (Mock-Ready)**
   - มีระบบ Seed ข้อมูลจำลองโครงสร้างองค์กรและพนักงาน (~12 ตำแหน่ง 5 แผนก) พร้อมหน้า **Org Chart Viewer** และออกแบบโครงสร้างแบบ Adapter ให้พร้อมต่อการเชื่อมระบบจริงใน Phase ถัดไป
 
@@ -92,12 +94,13 @@ Workflow-And-Authorization-System/
 │   │   ├── models/            # SQLAlchemy ORM models
 │   │   ├── schemas/           # Pydantic v2 request/response schemas
 │   │   └── services/          # Workflow engine, notification service, seed mock data
-│   └── tests/                 # Unit tests for workflow logic
-├── frontend/                  # Next.js 15 (App Router), TypeScript, Tailwind CSS
+│   ├── tests/                 # Unit tests for workflow & notification logic
+│   └── pytest.ini             # Pytest configuration
+├── frontend/                  # Next.js 15 (App Router, Standalone), TypeScript, Tailwind CSS
 │   └── src/
-│       ├── app/               # Pages (dashboard, requests, approvals, org-chart, admin, notifications)
-│       ├── components/        # Shared UI components (AppShell, Navbar, StatusBadge, Forms)
-│       └── lib/               # API client, TypeScript types, form configs
+│       ├── app/               # Pages (login, dashboard, requests, org-chart, notifications)
+│       ├── components/        # Shared UI & state (AppContext, AppShell, ConfirmModal, StatusBadge, Forms)
+│       └── lib/               # API client, TypeScript types, form configs & attachment rules
 ├── docs/                      # เอกสารออกแบบระบบ (SYSTEM_DESIGN.md) และภาพหน้าจอ (screenshots/)
 ├── docker-compose.yml         # Orchestration สำหรับ postgres, mailpit, backend, frontend
 ├── .env.example               # ตัวอย่างไฟล์ตั้งค่า Environment Variables

@@ -1,7 +1,7 @@
 # เอกสารออกแบบโครงสร้างระบบ (System Architecture & Design Document)
 **ชื่อโปรเจค:** Enterprise Workflow & Authorization Web Application  
-**สถานะเอกสาร:** v2.0 — Synced with Phase 1 MVP Implementation (`2026-12-16`)  
-**Tech Stack ที่ใช้งานจริง:** Python 3.12 (FastAPI 0.115) + Next.js 15 (React 19, TypeScript) + PostgreSQL 16 + Docker Compose + Mailpit
+**สถานะเอกสาร:** v2.1 — Synced with Phase 1 Implementation & Refactor (`2026-12-17`)  
+**Tech Stack ที่ใช้งานจริง:** Python 3.12 (FastAPI 0.115) + Next.js 15 (React 19, TypeScript, Standalone Build) + PostgreSQL 16 + Docker Compose + Mailpit
 
 ---
 
@@ -95,8 +95,9 @@ flowchart TD
    - `LINE_MANAGER`: ดึงหัวหน้างานโดยตรงของผู้ร้องขอจาก Org Chart
    - `REQUESTER_DEPT_HEAD`: ดึงหัวหน้าแผนกของผู้ร้องขอเอง (เหมาะสำหรับ **Intra-Department** หรือขั้นอนุมัติระดับแผนกต้นทางก่อนส่งข้ามแผนก)
    - `DEPARTMENT_HEAD`: ดึงหัวหน้าแผนกปลายทางที่กำหนดผ่าน `target_department_id` (เหมาะสำหรับ **Cross-Department** เช่น ขอสิทธิ์ SAP ต้องผ่านหัวหน้าแผนก IT หรือใบขอซื้อผ่านหัวหน้าแผนก Finance / Executive)
-   - `SPECIFIC_ROLE`: ระบุตามบทบาท/กลุ่มงาน (`target_role_id`)
+   - `SPECIFIC_ROLE`: ระบุตามบทบาท/กลุ่มงาน (`target_role_id`) โดยตรวจสอบทั้ง `Employee.is_active` และ `User.is_active`
    - `SPECIFIC_USER`: ระบุตัวบุคคลโดยตรง (`target_employee_id` เช่น SAP Specialist)
+   - *Active Approver Check:* ทุกประเภทจะตรวจสอบว่า `Employee.is_active == True` เสมอ หากผู้อนุมัติในขั้นนั้นถูกปิดใช้งาน/ลาออก ระบบจะข้ามขั้นนั้นอัตโนมัติเพื่อไม่ให้ Workflow ค้าง
 3. **Runtime Snapshot (การตรึงสายอนุมัติเมื่อกด Submit):**
    - ทันทีที่ผู้ร้องขอกด Submit ระบบจะคำนวณรายชื่อผู้อนุมัติทุกขั้นจาก Org Chart ณ เวลานั้น แล้วบันทึกเป็น `request_approval_steps`
    - ข้อดี: ทุกคนเห็นแผนผังสายอนุมัติล่วงหน้าได้ครบทุกขั้น และหากมีการย้ายแผนกกลางคัน เอกสารเดิมจะไม่พัง (พร้อมมีฟีเจอร์ให้ Admin Re-assign กรณีผู้อนุมัติลาออก/ลาพักร้อน)
@@ -145,7 +146,7 @@ stateDiagram-v2
 | **Cancelled** (ผู้ขอยกเลิก) | แจ้งยืนยันการยกเลิก | แจ้งยกเลิกงานรออนุมัติ | แจ้งยุติ Workflow |
 
 - **Email Content:** ระบุเลขที่เอกสาร, หัวข้อ, ผู้ร้องขอ, สถานะปัจจุบัน, ความคิดเห็นล่าสุด และปุ่ม **Deep Link** กดเปิดหน้ารายละเอียดเอกสารได้ทันที
-- **Notification Log:** บันทึกทุกฉบับที่ส่ง (ผู้รับ, หัวข้อ, สถานะ `PENDING`/`SENT`/`FAILED`, เวลาที่ส่ง) เพื่อตรวจสอบย้อนหลังได้
+- **Notification Log & Manual Retry:** บันทึกทุกฉบับที่ส่ง (ผู้รับ, บทบาทผู้รับ, หัวข้อ, สถานะ `PENDING`/`SENT`/`FAILED`, `error_message`, `retry_count`, เวลาที่ส่ง) พร้อมรองรับการกด **Resend รายรายการ** และ **Retry Failed ทั้งหมด** ผ่าน API และหน้า UI `/notifications`
 
 ### 3.6 Audit Trail Module (ประวัติการตรวจสอบ)
 บันทึกทุก Action แบบ Append-only (ห้ามแก้ไขหรือลบ):
@@ -368,28 +369,28 @@ sequenceDiagram
 | **Auth** | `POST /api/auth/login`, `GET /api/auth/me`, `GET /api/auth/demo-users` | เข้าสู่ระบบด้วย Stateless JWT, ดึงข้อมูลผู้ใช้และสิทธิ์, ดึงรายชื่อบัญชีทดสอบสำหรับ Quick Switch User |
 | **Org & Employees** | `GET /api/org-chart`, `GET /api/employees` | แสดงผังองค์กรแบบ Tree และรายชื่อพนักงาน (จาก Mock Data) |
 | **Document Types** | `GET /api/document-types` | ดึงประเภทเอกสารและโครงสร้างฟอร์มที่เปิดใช้งาน |
-| **Dashboard** | `GET /api/dashboard/summary` | สรุปตัวเลข KPI (งานรออนุมัติของฉัน, คำร้องที่ส่งไปแยกตามสถานะ) |
+| **Dashboard** | `GET /api/dashboard/summary` | สรุปตัวเลข KPI ด้วย SQL Aggregation (`GROUP BY` / `COUNT(DISTINCT)`) โดยไม่โหลดข้อมูลทั้งหมดเข้าหน่วยความจำ |
 | **Workflow Preview** | `POST /api/requests/preview-workflow` | จำลองสายอนุมัติให้ผู้ใช้เห็นก่อนกด Submit จริง |
-| **Requests & Approvals** | `GET /api/requests`, `POST /api/requests`, `GET /api/requests/{request_id}`, `PUT /api/requests/{request_id}`, `POST /api/requests/{request_id}/submit`, `POST /api/requests/{request_id}/approve`, `POST /api/requests/{request_id}/reject`, `POST /api/requests/{request_id}/return`, `POST /api/requests/{request_id}/cancel` | สร้าง, แก้ไข (Draft/Returned), ดูรายการ (กรองตาม scope เช่น pending/mine/department), ดูรายละเอียดพร้อม Approval Steps และ Audit Trail, ส่งอนุมัติ, อนุมัติ, ปฏิเสธ, ส่งกลับแก้ไข และยกเลิก |
-| **Attachments** | `POST /api/requests/{request_id}/attachments`, `GET /api/attachments/{attachment_id}` | อัปโหลดและดาวน์โหลดไฟล์แนบ (ตรวจสอบสิทธิ์และ Allowlist ก่อนดำเนินการ) |
-| **Admin & Logs** | `GET /api/admin/notification-logs` | ดูประวัติและสถานะการส่งอีเมลแจ้งเตือนทั้งหมด |
+| **Requests & Approvals** | `GET /api/requests` (`?scope=&status=&limit=&offset=`), `POST /api/requests`, `GET /api/requests/{request_id}`, `PUT /api/requests/{request_id}`, `POST /api/requests/{request_id}/submit`, `POST /api/requests/{request_id}/approve`, `POST /api/requests/{request_id}/reject`, `POST /api/requests/{request_id}/return`, `POST /api/requests/{request_id}/cancel` | สร้าง, แก้ไข (Draft/Returned), ดูรายการพร้อม SQL-level RBAC filtering & Pagination, ดูรายละเอียดพร้อม Approval Steps และ Audit Trail, ส่งอนุมัติ, อนุมัติ, ปฏิเสธ, ส่งกลับแก้ไข และยกเลิก |
+| **Attachments** | `POST /api/requests/{request_id}/attachments`, `GET /api/attachments/{attachment_id}` | อัปโหลดแบบ Chunked Streaming (64 KB/chunk, ≤ 10 MB, ตรวจ Allowlist) และดาวน์โหลดไฟล์แนบพร้อมตรวจสอบสิทธิ์ |
+| **Admin & Logs** | `GET /api/admin/notification-logs`, `POST /api/admin/notification-logs/{log_id}/resend`, `POST /api/admin/notification-logs/retry-failed` | ดูประวัติการส่งอีเมล, ส่งซ้ำรายรายการ และส่งซ้ำทุกรายการที่ล้มเหลว (`FAILED`) (เฉพาะ Admin / Manager) |
 
 ---
 
 ## 7. โครงสร้างหน้าจอผู้ใช้งาน (Implemented UI Sitemap — Phase 1)
 
-Frontend พัฒนาด้วย Next.js App Router ประกอบด้วย 6 หน้าหลัก:
+Frontend พัฒนาด้วย Next.js App Router พร้อม `AppProvider` (`AppContext`) สำหรับจัดการ Session/Summary State ร่วมกันทั้งแอป ลดการเรียก API ซ้ำเมื่อเปลี่ยนหน้า ประกอบด้วย 6 หน้าหลัก:
 
 1. **Login Page (`/login`):** หน้าเข้าสู่ระบบพร้อมปุ่ม *Quick Switch User* สำหรับสลับบทบาททดสอบ Flow ระหว่าง Staff → Manager → Cross-Dept Approver ได้ทันที
 2. **Dashboard & Request Workspace (`/`):** รวม KPI Cards สรุปสถานะงาน พร้อมแท็บสลับดู **Approval Inbox (งานรออนุมัติ)**, **My Requests (คำร้องของฉัน)** และรายการคำร้องในแผนกในหน้าเดียว
-3. **Create Request (`/requests/new`):** เลือกประเภทเอกสาร (Leave/OT, SAP Auth, Purchase Requisition) → กรอกฟอร์ม → แนบไฟล์ → **แสดง Preview สายอนุมัติอัตโนมัติ** → Save Draft หรือ Submit
+3. **Create Request (`/requests/new`):** เลือกประเภทเอกสาร (Leave/OT, SAP Auth, Purchase Requisition) → กรอกฟอร์มพร้อมค่าเริ่มต้น → แนบไฟล์ (ตรวจขนาด/นามสกุลฝั่ง Client) → **แสดง Preview สายอนุมัติอัตโนมัติ** (รองรับ `AbortSignal`) → Save Draft หรือ Submit
 4. **Request Detail Page (`/requests/[id]`):**
-   - ข้อมูลคำร้อง, ฟอร์มรายละเอียด และไฟล์แนบ (รองรับแก้ไขฟอร์มและส่งใหม่เมื่อสถานะเป็น `DRAFT` หรือ `RETURNED`)
+   - ข้อมูลคำร้อง, ฟอร์มรายละเอียด และไฟล์แนบ (อัปโหลดเพิ่มและดาวน์โหลดผ่าน JWT Blob Download; รองรับแก้ไขฟอร์มและส่งใหม่เมื่อสถานะเป็น `DRAFT` หรือ `RETURNED`)
    - **Visual Workflow Stepper** (แสดงแต่ละขั้นชัดเจนว่าใครอนุมัติแล้ว กำลังค้างอยู่ที่ใคร และใครคือคนถัดไป)
-   - ปุ่ม Action (`Approve` / `Reject` / `Return` / `Cancel`) พร้อมช่องกรอก Comment (แสดงเฉพาะผู้ที่มีสิทธิ์)
+   - ปุ่ม Action (`Approve` / `Reject` / `Return` / `Cancel` พร้อม `ConfirmModal` ยืนยันการยกเลิก) และช่องกรอก Comment (แสดงเฉพาะผู้ที่มีสิทธิ์)
    - **Audit Trail Timeline** แสดงประวัติการดำเนินการทุกขั้นตอน
 5. **Organization Chart Viewer (`/org-chart`):** แสดงแผนผังองค์กรจำลองแบบ Tree View เพื่อดูโครงสร้างแผนก หัวหน้าแผนก และสายบังคับบัญชา
-6. **Email Notification Logs (`/notifications`):** แสดงรายการอีเมลที่ระบบส่งออก (ผู้รับ, บทบาท, เหตุการณ์, สถานะ `SENT`/`FAILED`, เวลาที่ส่ง)
+6. **Email Notification Logs (`/notifications`):** แสดงรายการอีเมลที่ระบบส่งออก (ผู้รับ, บทบาท, เหตุการณ์, สถานะ `SENT`/`FAILED`, จำนวนครั้งที่ส่งซ้ำ `retry_count`) พร้อมปุ่ม **ส่งซ้ำรายรายการ** และ **ส่งซ้ำที่ล้มเหลวทั้งหมด**
 
 *(หมายเหตุ: หน้า Admin Settings สำหรับแก้ไข Org Chart และ Workflow Template ผ่าน UI อยู่ในแผน Phase 2)*
 
@@ -427,9 +428,10 @@ Company: Demo Enterprise Co., Ltd.
 
 ## 9. ข้อกำหนดด้านความปลอดภัยและคุณภาพระบบ (Non-Functional Requirements)
 
-- **Authorization Enforcement:** ตรวจสอบสิทธิ์การดูและอนุมัติเอกสารทุกครั้งที่ Backend API
+- **Authorization & Query Performance:** ตรวจสอบสิทธิ์การดูและอนุมัติเอกสารทุกครั้งที่ Backend API โดย Push เงื่อนไขสิทธิ์ (`WHERE` / `EXISTS`), Pagination และ Dashboard Aggregation ลงไปที่ระดับ SQL Query เพื่อรองรับข้อมูลปริมาณมาก
 - **Data Integrity & Concurrency:** ใช้ Database Transaction ทุกครั้งที่เปลี่ยนสถานะคำร้อง + Optimistic Locking ป้องกันการอนุมัติซ้อน
-- **File Security:** ตรวจสอบชนิดไฟล์ (Allowlist เช่น `.pdf`, `.png`, `.jpg`, `.xlsx`, `.docx`) และจำกัดขนาดไฟล์
+- **File Security & Streaming Upload:** ตรวจสอบชนิดไฟล์ (Allowlist เช่น `.pdf`, `.png`, `.jpg`, `.xlsx`, `.docx`, `.txt`), อัปโหลดแบบ Chunked Streaming (64 KB/chunk) จำกัดขนาด ≤ 10 MB และห้ามไฟล์ว่าง (0 bytes) พร้อมลบไฟล์ทิ้งทันทีหากอัปโหลดไม่สำเร็จ
+- **Container Optimization:** Frontend ใช้ Next.js `output: "standalone"` ร่วมกับ Multi-stage Docker Build (`deps` → `builder` → `runner`) เพื่อลดขนาด Production Image
 - **Email Testing in Development:** ช่วงพัฒนาแนะนำให้ใช้ Local Mock SMTP Server (เช่น **Mailpit** หรือ **MailHog**) เพื่อให้เห็นหน้าตาอีเมลที่ส่งออกจริงทุกฉบับโดยไม่ส่งไปรบกวนอีเมลจริง และสลับไปใช้ SMTP องค์กร (เช่น Microsoft 365 / SendGrid / AWS SES) ผ่าน Environment Variable ได้ทันทีเมื่อขึ้นใช้งานจริง
 
 ---
@@ -463,8 +465,8 @@ Workflow-And-Authorization-System/
 ├── docs/
 │   ├── SYSTEM_DESIGN.md       # เอกสารออกแบบระบบฉบับนี้
 │   └── screenshots/phase-1/   # ภาพตัวอย่างหน้าจอระบบ Phase 1
-├── backend/                   # FastAPI + SQLAlchemy + Alembic + Seed Mock Data + Pytest + Dockerfile
-├── frontend/                  # Next.js 15 + TypeScript + Tailwind CSS + Dockerfile
+├── backend/                   # FastAPI + SQLAlchemy + Alembic + Seed Mock Data + Pytest (pytest.ini) + Dockerfile
+├── frontend/                  # Next.js 15 (Standalone) + TypeScript + Tailwind CSS + AppContext + ConfirmModal + Dockerfile
 ├── docker-compose.yml         # รัน postgres, mailpit, backend, frontend
 ├── .env.example               # ตัวอย่าง Environment Variables
 ├── .gitignore
