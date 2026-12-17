@@ -52,31 +52,36 @@ def evaluate_condition(condition: dict[str, Any] | None, form_data: dict[str, An
     return False
 
 
+def _get_active_employee(db: Session, employee_id: str | None) -> Employee | None:
+    if not employee_id:
+        return None
+    emp = db.get(Employee, employee_id)
+    if emp and emp.is_active:
+        return emp
+    return None
+
+
 def _resolve_single_step_approver(
     db: Session, step: WorkflowTemplateStep, requester: Employee
 ) -> Employee | None:
     if step.approver_type == "LINE_MANAGER":
-        if requester.manager_id:
-            return db.get(Employee, requester.manager_id)
-        return None
+        return _get_active_employee(db, requester.manager_id)
 
     if step.approver_type == "REQUESTER_DEPT_HEAD":
         dept = db.get(Department, requester.department_id)
-        if dept and dept.head_employee_id:
-            return db.get(Employee, dept.head_employee_id)
+        if dept:
+            return _get_active_employee(db, dept.head_employee_id)
         return None
 
     if step.approver_type == "DEPARTMENT_HEAD":
         if step.target_department_id:
             dept = db.get(Department, step.target_department_id)
-            if dept and dept.head_employee_id:
-                return db.get(Employee, dept.head_employee_id)
+            if dept:
+                return _get_active_employee(db, dept.head_employee_id)
         return None
 
     if step.approver_type == "SPECIFIC_USER":
-        if step.target_employee_id:
-            return db.get(Employee, step.target_employee_id)
-        return None
+        return _get_active_employee(db, step.target_employee_id)
 
     if step.approver_type == "SPECIFIC_ROLE":
         if step.target_role_id:
@@ -84,7 +89,11 @@ def _resolve_single_step_approver(
                 select(Employee)
                 .join(User, User.employee_id == Employee.id)
                 .join(UserRole, UserRole.user_id == User.id)
-                .where(UserRole.role_id == step.target_role_id, Employee.is_active.is_(True))
+                .where(
+                    UserRole.role_id == step.target_role_id,
+                    Employee.is_active.is_(True),
+                    User.is_active.is_(True),
+                )
                 .limit(1)
             )
             return db.scalar(stmt)

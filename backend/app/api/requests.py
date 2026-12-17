@@ -4,8 +4,8 @@ import uuid
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
-from sqlalchemy import select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.api.deps import employee_to_brief, get_current_user, user_has_any_role
 from app.core.config import settings
@@ -38,6 +38,7 @@ router = APIRouter(prefix="/api", tags=["Requests & Approvals"])
 
 ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".xlsx", ".xls", ".docx", ".doc", ".txt"}
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+UPLOAD_CHUNK_SIZE = 64 * 1024  # 64 KB
 
 
 def _load_request_full(db: Session, request_id: str) -> Request:
@@ -164,44 +165,44 @@ def get_dashboard_summary(
     current_user: User = Depends(get_current_user),
 ):
     emp_id = current_user.employee.id
-    all_requests = db.scalars(
-        select(Request).options(joinedload(Request.approval_steps))
-    ).unique().all()
 
-    pending_my_approval = 0
-    my_in_review = 0
-    my_returned = 0
-    my_approved = 0
-    my_rejected = 0
+    status_rows = db.execute(
+        select(Request.status, func.count(Request.id))
+        .where(
+            Request.requester_id == emp_id,
+            Request.status.in_(("IN_REVIEW", "RETURNED", "APPROVED", "REJECTED")),
+        )
+        .group_by(Request.status)
+    ).all()
+    counts_by_status = {row[0]: int(row[1]) for row in status_rows}
 
-    for req in all_requests:
-        if req.requester_id == emp_id:
-            if req.status == "IN_REVIEW":
-                my_in_review += 1
-            elif req.status == "RETURNED":
-                my_returned += 1
-            elif req.status == "APPROVED":
-                my_approved += 1
-            elif req.status == "REJECTED":
-                my_rejected += 1
-
-        if req.status == "IN_REVIEW" and req.current_step_order is not None:
-            for s in req.approval_steps:
-                if (
-                    s.revision_no == req.revision_no
-                    and s.step_order == req.current_step_order
-                    and s.status == "PENDING"
-                    and s.assigned_approver_id == emp_id
-                ):
-                    pending_my_approval += 1
-                    break
+    pending_my_approval = (
+        db.scalar(
+            select(func.count(func.distinct(Request.id)))
+            .join(
+                RequestApprovalStep,
+                and_(
+                    RequestApprovalStep.request_id == Request.id,
+                    RequestApprovalStep.revision_no == Request.revision_no,
+                    RequestApprovalStep.step_order == Request.current_step_order,
+                ),
+            )
+            .where(
+                Request.status == "IN_REVIEW",
+                Request.current_step_order.is_not(None),
+                RequestApprovalStep.status == "PENDING",
+                RequestApprovalStep.assigned_approver_id == emp_id,
+            )
+        )
+        or 0
+    )
 
     return DashboardSummaryOut(
-        pending_my_approval=pending_my_approval,
-        my_in_review=my_in_review,
-        my_returned=my_returned,
-        my_approved=my_approved,
-        my_rejected=my_rejected,
+        pending_my_approval=int(pending_my_approval),
+        my_in_review=counts_by_status.get("IN_REVIEW", 0),
+        my_returned=counts_by_status.get("RETURNED", 0),
+        my_approved=counts_by_status.get("APPROVED", 0),
+        my_rejected=counts_by_status.get("REJECTED", 0),
     )
 
 
@@ -236,37 +237,65 @@ def preview_workflow(
 def list_requests(
     scope: str = Query(default="all", pattern="^(all|mine|pending_approval)$"),
     status_filter: str | None = Query(default=None, alias="status"),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    requests = db.scalars(
-        select(Request)
-        .options(
-            joinedload(Request.document_type),
-            joinedload(Request.requester).joinedload(Employee.department),
-            joinedload(Request.approval_steps)
-            .joinedload(RequestApprovalStep.assigned_approver)
-            .joinedload(Employee.department),
+    emp = current_user.employee
+    emp_id = emp.id
+    is_admin = user_has_any_role(current_user, {"SYSTEM_ADMIN", "WORKFLOW_ADMIN"})
+    is_manager = user_has_any_role(current_user, {"MANAGER"})
+
+    stmt = select(Request).options(
+        joinedload(Request.document_type),
+        joinedload(Request.requester).joinedload(Employee.department),
+        selectinload(Request.approval_steps)
+        .joinedload(RequestApprovalStep.assigned_approver)
+        .joinedload(Employee.department),
+    )
+
+    # Push authorization filter down to SQL
+    if not is_admin:
+        auth_conditions = [
+            Request.requester_id == emp_id,
+            exists(
+                select(1).where(
+                    RequestApprovalStep.request_id == Request.id,
+                    RequestApprovalStep.assigned_approver_id == emp_id,
+                )
+            ),
+        ]
+        if is_manager:
+            auth_conditions.append(Request.requester.has(Employee.department_id == emp.department_id))
+        stmt = stmt.where(or_(*auth_conditions))
+
+    if status_filter:
+        stmt = stmt.where(Request.status == status_filter)
+
+    if scope == "mine":
+        stmt = stmt.where(Request.requester_id == emp_id)
+    elif scope == "pending_approval":
+        stmt = stmt.where(
+            Request.status == "IN_REVIEW",
+            Request.current_step_order.is_not(None),
+            exists(
+                select(1).where(
+                    RequestApprovalStep.request_id == Request.id,
+                    RequestApprovalStep.revision_no == Request.revision_no,
+                    RequestApprovalStep.step_order == Request.current_step_order,
+                    RequestApprovalStep.status == "PENDING",
+                    RequestApprovalStep.assigned_approver_id == emp_id,
+                )
+            ),
         )
-        .order_by(Request.updated_at.desc())
-    ).unique().all()
 
-    emp_id = current_user.employee.id
-    filtered: list[RequestSummaryOut] = []
-    for req in requests:
-        if not _can_view_request(current_user, req):
-            continue
-        if status_filter and req.status != status_filter:
-            continue
-        if scope == "mine" and req.requester_id != emp_id:
-            continue
-        if scope == "pending_approval":
-            curr = _get_current_approver(req)
-            if not curr or curr.id != emp_id:
-                continue
-        filtered.append(_to_summary(req))
-
-    return filtered
+    requests = (
+        db.scalars(stmt.order_by(Request.updated_at.desc()).offset(offset).limit(limit))
+        .unique()
+        .all()
+    )
+    return [_to_summary(req) for req in requests]
 
 
 @router.post("/requests", response_model=RequestDetailOut, status_code=201)
@@ -441,15 +470,29 @@ async def upload_attachment(
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"File type '{ext}' is not allowed")
 
-    content = await file.read()
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=400, detail="File exceeds 10MB limit")
-
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     stored_name = f"{uuid.uuid4()}{ext}"
     full_path = os.path.join(settings.UPLOAD_DIR, stored_name)
-    with open(full_path, "wb") as f:
-        f.write(content)
+
+    total_bytes = 0
+    try:
+        with open(full_path, "wb") as f:
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=400, detail="File exceeds 10MB limit")
+                f.write(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    except Exception:
+        if os.path.exists(full_path):
+            os.remove(full_path)
+        raise
+    finally:
+        await file.close()
 
     attachment = RequestAttachment(
         request_id=req.id,
