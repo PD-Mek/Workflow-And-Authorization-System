@@ -16,44 +16,28 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { useApp } from "@/components/AppContext";
 import { Avatar } from "@/components/Avatar";
 import { useToast } from "@/components/ToastProvider";
-import { api, clearSession, getStoredToken, getStoredUser, setSession } from "@/lib/api";
-import type { DemoUserItem, UserProfile } from "@/lib/types";
+import { api, clearSession, setSession } from "@/lib/api";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const { showToast } = useToast();
+  const { user, summary, demoUsers, setUser } = useApp();
 
-  const [user, setUser] = useState<UserProfile | null>(null);
-  const [pendingCount, setPendingCount] = useState<number>(0);
-  const [demoUsers, setDemoUsers] = useState<DemoUserItem[]>([]);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
 
   const isLoginPage = pathname === "/login";
+  const pendingCount = summary?.pending_my_approval ?? 0;
 
   useEffect(() => {
     setMobileMenuOpen(false);
     setSwitcherOpen(false);
-    if (isLoginPage) return;
-
-    const stored = getStoredUser();
-    setUser(stored);
-
-    if (getStoredToken()) {
-      api
-        .dashboardSummary()
-        .then((s) => setPendingCount(s.pending_my_approval))
-        .catch(() => {});
-      api
-        .demoUsers()
-        .then(setDemoUsers)
-        .catch(() => {});
-    }
-  }, [pathname, isLoginPage]);
+  }, [pathname]);
 
   if (isLoginPage) {
     return <>{children}</>;

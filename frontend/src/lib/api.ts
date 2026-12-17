@@ -1,4 +1,5 @@
 import type {
+  AttachmentOut,
   DashboardSummaryOut,
   DemoUserItem,
   DepartmentNode,
@@ -92,10 +93,15 @@ export const api = {
   orgChart: () => apiFetch<DepartmentNode[]>("/api/org-chart"),
   documentTypes: () => apiFetch<DocumentTypeOut[]>("/api/document-types"),
 
-  previewWorkflow: (document_type_id: string, form_data: Record<string, unknown>) =>
+  previewWorkflow: (
+    document_type_id: string,
+    form_data: Record<string, unknown>,
+    signal?: AbortSignal
+  ) =>
     apiFetch<WorkflowPreviewResponse>("/api/requests/preview-workflow", {
       method: "POST",
       body: JSON.stringify({ document_type_id, form_data }),
+      signal,
     }),
 
   listRequests: (scope: "all" | "mine" | "pending_approval" = "all") =>
@@ -154,11 +160,57 @@ export const api = {
   uploadAttachment: (requestId: string, file: File) => {
     const formData = new FormData();
     formData.append("file", file);
-    return apiFetch(`/api/requests/${requestId}/attachments`, {
+    return apiFetch<AttachmentOut>(`/api/requests/${requestId}/attachments`, {
       method: "POST",
       body: formData,
     });
   },
 
+  downloadAttachment: async (attachmentId: string, fileName: string): Promise<void> => {
+    const token = getStoredToken();
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    const res = await fetch(`${API_BASE}/api/attachments/${attachmentId}`, {
+      headers,
+      cache: "no-store",
+    });
+    if (res.status === 401 && typeof window !== "undefined") {
+      clearSession();
+      window.location.href = "/login";
+      throw new Error("Session expired");
+    }
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errData = await res.json();
+        detail = errData.detail || detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+
   notificationLogs: () => apiFetch<NotificationLogOut[]>("/api/admin/notification-logs"),
+
+  resendNotificationLog: (logId: string) =>
+    apiFetch<NotificationLogOut>(`/api/admin/notification-logs/${logId}/resend`, {
+      method: "POST",
+    }),
+
+  retryFailedNotifications: () =>
+    apiFetch<NotificationLogOut[]>("/api/admin/notification-logs/retry-failed", {
+      method: "POST",
+    }),
 };

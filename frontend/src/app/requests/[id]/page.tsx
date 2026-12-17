@@ -5,29 +5,42 @@ import {
   Ban,
   CheckCircle2,
   Clock,
+  Download,
   Edit3,
   History,
+  Paperclip,
   RotateCcw,
   Send,
   ShieldAlert,
+  Upload,
   XCircle,
 } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useApp } from "@/components/AppContext";
 import { Avatar } from "@/components/Avatar";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { DocumentFormFields } from "@/components/DocumentFormFields";
 import { PriorityBadge, StatusBadge } from "@/components/StatusBadge";
 import { useToast } from "@/components/ToastProvider";
 import { api, getStoredToken } from "@/lib/api";
-import { FIELD_LABELS_TH, formatFieldValue } from "@/lib/formConfig";
+import {
+  ALLOWED_ATTACHMENT_EXTENSIONS,
+  FIELD_LABELS_TH,
+  formatFieldValue,
+  getDefaultFormData,
+  MAX_ATTACHMENT_BYTES,
+} from "@/lib/formConfig";
 import type { RequestDetailOut } from "@/lib/types";
 
 export default function RequestDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
   const { showToast } = useToast();
+  const { refreshSummary } = useApp();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const requestId = params.id;
 
   const [req, setReq] = useState<RequestDetailOut | null>(null);
@@ -36,6 +49,9 @@ export default function RequestDetailPage() {
 
   const [actionComment, setActionComment] = useState("");
   const [busy, setBusy] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [cancelModalOpen, setCancelModalOpen] = useState(false);
 
   // Structured Edit mode for DRAFT or RETURNED
   const [editTitle, setEditTitle] = useState("");
@@ -49,7 +65,10 @@ export default function RequestDetailPage() {
       const data = await api.getRequest(requestId);
       setReq(data);
       setEditTitle(data.title);
-      setEditFormData(data.form_data || {});
+      setEditFormData({
+        ...getDefaultFormData(data.document_type_code),
+        ...(data.form_data || {}),
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "ไม่สามารถโหลดรายละเอียดคำร้องได้");
     } finally {
@@ -93,9 +112,14 @@ export default function RequestDetailPage() {
       }
       setReq(updated);
       setEditTitle(updated.title);
-      setEditFormData(updated.form_data || {});
+      setEditFormData({
+        ...getDefaultFormData(updated.document_type_code),
+        ...(updated.form_data || {}),
+      });
       setActionComment("");
       setIsEditing(false);
+      setCancelModalOpen(false);
+      await refreshSummary();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "ดำเนินการไม่สำเร็จ";
       setError(msg);
@@ -127,12 +151,58 @@ export default function RequestDetailPage() {
       }
       setReq(updated);
       setIsEditing(false);
+      await refreshSummary();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "บันทึกการแก้ไขไม่สำเร็จ";
       setError(msg);
       showToast(msg, "error");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleUploadAttachment = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !req) return;
+
+    const dotIdx = file.name.lastIndexOf(".");
+    const ext = dotIdx >= 0 ? file.name.slice(dotIdx).toLowerCase() : "";
+    if (!ALLOWED_ATTACHMENT_EXTENSIONS.includes(ext)) {
+      showToast(`ไม่รองรับไฟล์ประเภท "${ext || file.name}"`, "error");
+      return;
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      showToast(`ไฟล์ "${file.name}" มีขนาดเกิน 10 MB`, "error");
+      return;
+    }
+    if (file.size === 0) {
+      showToast(`ไฟล์ "${file.name}" ไม่มีข้อมูล`, "error");
+      return;
+    }
+
+    setUploadingFile(true);
+    try {
+      const uploaded = await api.uploadAttachment(req.id, file);
+      setReq((prev) =>
+        prev ? { ...prev, attachments: [...prev.attachments, uploaded] } : prev
+      );
+      showToast(`อัปโหลดไฟล์ "${uploaded.file_name}" เรียบร้อยแล้ว`, "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "อัปโหลดไฟล์ไม่สำเร็จ", "error");
+    } finally {
+      setUploadingFile(false);
+    }
+  };
+
+  const handleDownloadAttachment = async (attachmentId: string, fileName: string) => {
+    setDownloadingId(attachmentId);
+    try {
+      await api.downloadAttachment(attachmentId, fileName);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "ดาวน์โหลดไฟล์ไม่สำเร็จ", "error");
+    } finally {
+      setDownloadingId(null);
     }
   };
 
@@ -320,6 +390,73 @@ export default function RequestDetailPage() {
             )}
           </div>
 
+          {/* Attachments Card */}
+          <div className="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-6 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Paperclip className="w-4 h-4 text-indigo-600" />
+                <h2 className="text-base font-bold text-slate-900">
+                  เอกสารแนบ ({req.attachments.length})
+                </h2>
+              </div>
+              {req.can_edit && (
+                <>
+                  <button
+                    type="button"
+                    disabled={uploadingFile}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 px-3 py-1.5 rounded-lg transition"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{uploadingFile ? "กำลังอัปโหลด..." : "อัปโหลดไฟล์แนบ"}</span>
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept={ALLOWED_ATTACHMENT_EXTENSIONS.join(",")}
+                    onChange={handleUploadAttachment}
+                    className="hidden"
+                  />
+                </>
+              )}
+            </div>
+
+            {req.attachments.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                ยังไม่มีเอกสารแนบในคำร้องนี้
+                {req.can_edit ? " (สามารถแนบไฟล์ PDF, รูปภาพ, Excel, Word หรือ TXT ขนาดไม่เกิน 10 MB ได้)" : ""}
+              </p>
+            ) : (
+              <ul className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
+                {req.attachments.map((att) => (
+                  <li
+                    key={att.id}
+                    className="flex items-center justify-between gap-3 px-4 py-3 bg-slate-50/50 hover:bg-slate-50 transition text-xs"
+                  >
+                    <div className="min-w-0 flex items-center gap-2.5">
+                      <Paperclip className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900 truncate">{att.file_name}</div>
+                        <div className="text-[11px] text-slate-400">
+                          อัปโหลดเมื่อ {new Date(att.uploaded_at).toLocaleString("th-TH")}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={downloadingId === att.id}
+                      onClick={() => handleDownloadAttachment(att.id, att.file_name)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-indigo-300 hover:text-indigo-700 text-slate-700 font-semibold shrink-0 disabled:opacity-50 transition"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{downloadingId === att.id ? "กำลังโหลด..." : "ดาวน์โหลด"}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
           {/* Approver Action Card */}
           {req.can_approve && (
             <div className="bg-gradient-to-br from-amber-50 to-orange-50/60 rounded-2xl border border-amber-200 p-6 space-y-4 shadow-sm">
@@ -374,8 +511,9 @@ export default function RequestDetailPage() {
           {req.can_cancel && (
             <div className="flex justify-end">
               <button
+                type="button"
                 disabled={busy}
-                onClick={() => handleAction("cancel")}
+                onClick={() => setCancelModalOpen(true)}
                 className="inline-flex items-center gap-1.5 text-xs text-rose-700 hover:text-rose-900 font-semibold px-3 py-1.5 rounded-lg hover:bg-rose-50 transition"
               >
                 <Ban className="w-3.5 h-3.5" />
@@ -529,6 +667,17 @@ export default function RequestDetailPage() {
           )}
         </div>
       </div>
+      <ConfirmModal
+        open={cancelModalOpen}
+        title="ยืนยันการยกเลิกคำร้อง"
+        description={`คุณต้องการยกเลิกคำร้อง ${req.request_no} (${req.title}) ใช่หรือไม่? เมื่อยกเลิกแล้วจะไม่สามารถย้อนกลับได้`}
+        confirmLabel="ยืนยันยกเลิกคำร้อง"
+        cancelLabel="กลับไปก่อน"
+        variant="danger"
+        busy={busy}
+        onConfirm={() => handleAction("cancel")}
+        onCancel={() => setCancelModalOpen(false)}
+      />
     </div>
   );
 }

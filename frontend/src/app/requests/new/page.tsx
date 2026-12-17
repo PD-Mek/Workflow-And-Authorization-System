@@ -1,26 +1,36 @@
 "use client";
 
-import { ArrowLeft, GitBranch, Save, Send, Sparkles } from "lucide-react";
+import { ArrowLeft, GitBranch, Paperclip, Save, Send, Sparkles, Trash2, Upload } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
+import { useApp } from "@/components/AppContext";
 import { Avatar } from "@/components/Avatar";
 import { DocumentFormFields } from "@/components/DocumentFormFields";
 import { useToast } from "@/components/ToastProvider";
 import { api, getStoredToken } from "@/lib/api";
+import {
+  ALLOWED_ATTACHMENT_EXTENSIONS,
+  getDefaultFormData,
+  MAX_ATTACHMENT_BYTES,
+} from "@/lib/formConfig";
 import type { DocumentTypeOut, WorkflowPreviewResponse } from "@/lib/types";
 
 export default function NewRequestPage() {
   const router = useRouter();
   const { showToast } = useToast();
+  const { refreshSummary } = useApp();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [docTypes, setDocTypes] = useState<DocumentTypeOut[]>([]);
   const [selectedDocId, setSelectedDocId] = useState("");
   const [title, setTitle] = useState("");
   const [priority, setPriority] = useState("NORMAL");
   const [formData, setFormData] = useState<Record<string, unknown>>({});
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [preview, setPreview] = useState<WorkflowPreviewResponse | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -34,6 +44,7 @@ export default function NewRequestPage() {
       setDocTypes(list);
       if (list.length > 0) {
         setSelectedDocId(list[0].id);
+        setFormData(getDefaultFormData(list[0].code));
       }
     });
   }, [router]);
@@ -42,18 +53,70 @@ export default function NewRequestPage() {
 
   useEffect(() => {
     if (!selectedDocId) return;
+    const controller = new AbortController();
+    setPreviewLoading(true);
     setPreviewError(null);
-    api
-      .previewWorkflow(selectedDocId, formData)
-      .then(setPreview)
-      .catch((err) => {
-        setPreview(null);
-        setPreviewError(err instanceof Error ? err.message : "ไม่สามารถคำนวณสายอนุมัติได้");
-      });
+
+    const timer = setTimeout(() => {
+      api
+        .previewWorkflow(selectedDocId, formData, controller.signal)
+        .then((res) => {
+          setPreview(res);
+          setPreviewError(null);
+        })
+        .catch((err) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setPreview(null);
+          setPreviewError(err instanceof Error ? err.message : "ไม่สามารถคำนวณสายอนุมัติได้");
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setPreviewLoading(false);
+          }
+        });
+    }, 350);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [selectedDocId, formData]);
 
   const setField = (key: string, value: string | number) => {
     setFormData((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const handleFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (selected.length === 0) return;
+
+    const validFiles: File[] = [];
+    for (const file of selected) {
+      const dotIdx = file.name.lastIndexOf(".");
+      const ext = dotIdx >= 0 ? file.name.slice(dotIdx).toLowerCase() : "";
+      if (!ALLOWED_ATTACHMENT_EXTENSIONS.includes(ext)) {
+        showToast(`ไม่รองรับไฟล์ประเภท "${ext || file.name}"`, "error");
+        continue;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        showToast(`ไฟล์ "${file.name}" มีขนาดเกิน 10 MB`, "error");
+        continue;
+      }
+      if (file.size === 0) {
+        showToast(`ไฟล์ "${file.name}" ไม่มีข้อมูล`, "error");
+        continue;
+      }
+      validFiles.push(file);
+    }
+
+    if (validFiles.length > 0) {
+      setPendingFiles((prev) => [...prev, ...validFiles]);
+    }
+  };
+
+  const removePendingFile = (index: number) => {
+    setPendingFiles((prev) => prev.filter((_, i) => i !== index));
   };
 
   const handleSave = async (submitImmediately: boolean) => {
@@ -64,13 +127,31 @@ export default function NewRequestPage() {
     setSubmitting(true);
     setError(null);
     try {
-      const created = await api.createRequest({
+      const hasFiles = pendingFiles.length > 0;
+      const mergedFormData = {
+        ...getDefaultFormData(selectedDoc?.code),
+        ...formData,
+      };
+
+      // If attachments exist, create as DRAFT first, upload attachments, then submit if requested
+      let created = await api.createRequest({
         document_type_id: selectedDocId,
         title: title.trim(),
         priority,
-        form_data: formData,
-        submit_immediately: submitImmediately,
+        form_data: mergedFormData,
+        submit_immediately: submitImmediately && !hasFiles,
       });
+
+      if (hasFiles) {
+        for (const file of pendingFiles) {
+          await api.uploadAttachment(created.id, file);
+        }
+        if (submitImmediately) {
+          created = await api.submitRequest(created.id);
+        }
+      }
+
+      await refreshSummary();
       showToast(
         submitImmediately
           ? `ส่งคำร้อง ${created.request_no} เข้าสู่สายอนุมัติเรียบร้อยแล้ว`
@@ -119,7 +200,7 @@ export default function NewRequestPage() {
               type="button"
               onClick={() => {
                 setSelectedDocId(d.id);
-                setFormData({});
+                setFormData(getDefaultFormData(d.code));
               }}
               className={`text-left p-4 rounded-2xl border-2 transition-all ${
                 active
@@ -182,6 +263,61 @@ export default function NewRequestPage() {
             />
           )}
 
+          {/* Attachments Picker */}
+          <div className="pt-4 border-t border-slate-100 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-slate-800">
+                <Paperclip className="w-4 h-4 text-indigo-600" />
+                <span className="text-xs font-bold">เอกสารแนบประกอบคำร้อง (ไม่บังคับ)</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 px-3 py-1.5 rounded-lg transition"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>เลือกไฟล์แนบ</span>
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept={ALLOWED_ATTACHMENT_EXTENSIONS.join(",")}
+                onChange={handleFilesSelected}
+                className="hidden"
+              />
+            </div>
+            <p className="text-[11px] text-slate-400">
+              รองรับ PDF, รูปภาพ (PNG/JPG), Excel, Word, TXT ขนาดไม่เกิน 10 MB ต่อไฟล์
+            </p>
+            {pendingFiles.length > 0 && (
+              <ul className="space-y-2">
+                {pendingFiles.map((file, idx) => (
+                  <li
+                    key={`${file.name}-${idx}`}
+                    className="flex items-center justify-between gap-3 bg-slate-50 border border-slate-200/80 rounded-xl px-3.5 py-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Paperclip className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="font-medium text-slate-800 truncate">{file.name}</span>
+                      <span className="text-[11px] text-slate-400 shrink-0">
+                        ({(file.size / 1024).toFixed(1)} KB)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removePendingFile(idx)}
+                      aria-label={`ลบไฟล์ ${file.name}`}
+                      className="text-slate-400 hover:text-rose-600 p-1 rounded transition shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
           <div className="flex flex-wrap items-center justify-end gap-3 pt-5 border-t border-slate-100">
             <button
               type="button"
@@ -212,7 +348,9 @@ export default function NewRequestPage() {
             </div>
             <div className="min-w-0">
               <h2 className="text-sm font-bold text-slate-900">สายการอนุมัติล่วงหน้า</h2>
-              <p className="text-[11px] text-slate-500">คำนวณอัตโนมัติจาก Org Chart</p>
+              <p className="text-[11px] text-slate-500">
+                {previewLoading ? "กำลังคำนวณสายอนุมัติ..." : "คำนวณอัตโนมัติจาก Org Chart"}
+              </p>
             </div>
           </div>
 

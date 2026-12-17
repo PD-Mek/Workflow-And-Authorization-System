@@ -16,17 +16,17 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 
+import { useApp } from "@/components/AppContext";
 import { Avatar } from "@/components/Avatar";
 import { PriorityBadge, StatusBadge } from "@/components/StatusBadge";
-import { api, getStoredToken, getStoredUser } from "@/lib/api";
-import type { DashboardSummaryOut, RequestSummaryOut, UserProfile } from "@/lib/types";
+import { api, getStoredToken } from "@/lib/api";
+import type { RequestSummaryOut } from "@/lib/types";
 
 type ScopeTab = "pending_approval" | "mine" | "all";
 
 export default function DashboardPage() {
   const router = useRouter();
-  const [user, setUser] = useState<UserProfile | null>(null);
-  const [summary, setSummary] = useState<DashboardSummaryOut | null>(null);
+  const { user, summary, refreshSummary } = useApp();
   const [requests, setRequests] = useState<RequestSummaryOut[]>([]);
   const [activeTab, setActiveTab] = useState<ScopeTab>("pending_approval");
   const [searchQuery, setSearchQuery] = useState("");
@@ -40,17 +40,17 @@ export default function DashboardPage() {
       router.replace("/login");
       return;
     }
-    setUser(getStoredUser());
+    refreshSummary();
+  }, [refreshSummary, router]);
+
+  useEffect(() => {
+    if (!getStoredToken()) return;
 
     const load = async () => {
       setLoading(true);
       setError(null);
       try {
-        const [sumRes, reqRes] = await Promise.all([
-          api.dashboardSummary(),
-          api.listRequests(activeTab),
-        ]);
-        setSummary(sumRes);
+        const reqRes = await api.listRequests(activeTab);
         setRequests(reqRes);
       } catch (err) {
         setError(err instanceof Error ? err.message : "ไม่สามารถโหลดข้อมูล Dashboard ได้");
@@ -59,7 +59,7 @@ export default function DashboardPage() {
       }
     };
     load();
-  }, [activeTab, router]);
+  }, [activeTab]);
 
   const filteredRequests = useMemo(() => {
     return requests.filter((r) => {

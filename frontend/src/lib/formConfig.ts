@@ -1,3 +1,26 @@
+export const ALLOWED_ATTACHMENT_EXTENSIONS = [
+  ".pdf",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".xlsx",
+  ".xls",
+  ".docx",
+  ".doc",
+  ".txt",
+];
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB
+
+export function getDefaultFormData(docCode?: string): Record<string, unknown> {
+  if (docCode === "LEAVE_OT") {
+    return { request_subtype: "Annual Leave" };
+  }
+  if (docCode === "SAP_AUTH") {
+    return { sap_system: "S/4HANA PRD" };
+  }
+  return {};
+}
+
 export const FIELD_LABELS_TH: Record<string, string> = {
   request_subtype: "ประเภทย่อย",
   start_date: "วันที่เริ่มต้น",

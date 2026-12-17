@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Noto_Sans_Thai } from "next/font/google";
 import "./globals.css";
+import { AppProvider } from "@/components/AppContext";
 import { AppShell } from "@/components/AppShell";
 import { ToastProvider } from "@/components/ToastProvider";
 
@@ -21,7 +22,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="th" className={notoSansThai.variable}>
       <body className={`${notoSansThai.className} font-sans min-h-screen antialiased`}>
         <ToastProvider>
-          <AppShell>{children}</AppShell>
+          <AppProvider>
+            <AppShell>{children}</AppShell>
+          </AppProvider>
         </ToastProvider>
       </body>
     </html>
